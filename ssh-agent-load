@@ -1,0 +1,81 @@
+#!/bin/sh
+# ssh-agent-load: start or reuse an ssh-agent, then load every private key in
+# ~/.ssh. The agent listens on a stable socket so later login sessions can
+# reuse it by exporting SSH_AUTH_SOCK to that path.
+#
+# Environment overrides:
+#   SSH_AGENT_SOCK  socket path    (default: ~/.ssh/agent/ssh-agent.sock)
+#   SSH_KEY_DIR     directory scan (default: ~/.ssh)
+set -u
+
+sock="${SSH_AGENT_SOCK:-$HOME/.ssh/agent/ssh-agent.sock}"
+keydir="${SSH_KEY_DIR:-$HOME/.ssh}"
+agentdir=$(dirname "$sock")
+
+die() {
+	echo "ssh-agent-load: $*" >&2
+	exit 1
+}
+
+command -v ssh-add >/dev/null 2>&1 || die "ssh-add not found"
+command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen not found"
+[ -d "$keydir" ] || die "key directory not found: $keydir"
+
+mkdir -p "$agentdir" || die "cannot create $agentdir"
+chmod 700 "$agentdir" 2>/dev/null || true
+
+SSH_AUTH_SOCK=$sock
+export SSH_AUTH_SOCK
+
+# ssh-add -l: 0 = agent has keys, 1 = agent running but empty, 2 = no agent
+ssh-add -l >/dev/null 2>&1
+status=$?
+if [ "$status" -eq 2 ]; then
+	rm -f "$sock"
+	eval "$(ssh-agent -a "$sock" -s)" >/dev/null 2>&1 ||
+		die "failed to start ssh-agent on $sock"
+fi
+
+loaded=$(ssh-add -l 2>/dev/null || true)
+added=0
+skipped=0
+
+for key in "$keydir"/*; do
+	[ -f "$key" ] || continue
+	case "$key" in
+		*.pub|*/authorized_keys|*/known_hosts|*/known_hosts.old|*/config|*/rc)
+			continue ;;
+	esac
+
+	fingerprint=$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}')
+	[ -n "$fingerprint" ] || continue
+
+	case $loaded in
+		*"$fingerprint"*)
+			echo "already loaded: ${key##*/}"
+			skipped=$((skipped + 1))
+			continue
+			;;
+	esac
+
+	# ssh-keygen -y with an empty passphrase fails on encrypted keys.
+	if ! ssh-keygen -y -P '' -f "$key" >/dev/null 2>&1; then
+		if [ -t 0 ]; then
+			if ssh-add "$key"; then
+				added=$((added + 1))
+			fi
+		else
+			echo "needs passphrase (skipped): ${key##*/}" >&2
+			echo "  run: ssh-add $key" >&2
+		fi
+	elif ssh-add "$key" >/dev/null 2>&1; then
+		echo "added: ${key##*/}"
+		added=$((added + 1))
+	else
+		echo "ssh-agent-load: failed to add ${key##*/}" >&2
+	fi
+
+	loaded=$(ssh-add -l 2>/dev/null || true)
+done
+
+echo "ssh-agent ready: $sock ($added added, $skipped already loaded)"
