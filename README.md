@@ -18,12 +18,17 @@ export SSH_AUTH_SOCK="$HOME/.ssh/agent/ssh-agent.sock"
 - Skips keys whose fingerprint is already loaded, so re-running is a no-op.
 - Handles duplicate key files: identical keys are never added twice.
 - Detects passphrase-protected keys and prompts only when a terminal exists.
+- Tries each passphrase against every still-locked key, so keys that share a
+  passphrase only need it entered once.
+- Passphrases are passed to `ssh-add` through the environment, never written
+  to a file.
 - POSIX `sh`; no bashisms. Works on Linux, macOS, the BSDs, and Termux.
 
 ## Requirements
 
 - POSIX `sh`
-- OpenSSH with `ssh-agent -a` support (OpenSSH 6.7+, i.e. anything current)
+- OpenSSH 8.4+ (for `SSH_ASKPASS_REQUIRE=force`, used to unlock encrypted
+  keys without writing the passphrase to a file)
 - `awk` (present on all common systems)
 
 ## Install
@@ -66,7 +71,8 @@ export SSH_AUTH_SOCK="$HOME/.ssh/agent/ssh-agent.sock"
 ```
 
 Run it from an interactive terminal the first time if any key is
-passphrase-protected; `ssh-add` prompts on the terminal, not on stdin.
+passphrase-protected; the script prompts on the terminal for each distinct
+passphrase.
 
 ## Configuration
 
@@ -87,7 +93,11 @@ Non-key files are ignored: `*.pub`, `config`, `known_hosts`, `known_hosts.old`,
 3. Each private key's fingerprint is compared against loaded identities; only
    missing keys are passed to `ssh-add`.
 4. Encrypted keys are detected with `ssh-keygen -y -P ''` and are skipped with
-   a hint when no terminal is available.
+   a hint when no terminal is available. With a terminal, each passphrase is
+   tried against every remaining encrypted key, so a shared passphrase is only
+   entered once. To add an encrypted key, the script re-executes itself as
+   `ssh-add`'s askpass helper, printing the passphrase that was passed through
+   the environment — so it never touches a file.
 
 ## License
 

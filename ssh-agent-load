@@ -6,15 +6,33 @@
 # Environment overrides:
 #   SSH_AGENT_SOCK  socket path    (default: ~/.ssh/agent/ssh-agent.sock)
 #   SSH_KEY_DIR     directory scan (default: ~/.ssh)
+#
+# Requires OpenSSH 8.4+ (for SSH_ASKPASS_REQUIRE=force).
 set -u
+
+# Re-entrant mode: ssh-add re-executes this script as its askpass helper and
+# expects the passphrase on stdout. The passphrase travels through the
+# environment (SSH_ASKPASS_PASSWORD), never through a file on disk.
+if [ "${SSH_ASKPASS_HELPER:-}" = 1 ]; then
+    printf '%s\n' "${SSH_ASKPASS_PASSWORD:-}"
+    exit 0
+fi
+
+# Path to this script, so ssh-add can re-exec it as the askpass helper no
+# matter how it was invoked (bare name, relative path, ...).
+case $0 in
+    */*) script_path=$(cd "$(dirname "$0")" && pwd)/$(basename "$0") ;;
+    *)   script_path=$(command -v "$0" 2>/dev/null) ;;
+esac
+[ -n "$script_path" ] || script_path=$0
 
 sock="${SSH_AGENT_SOCK:-$HOME/.ssh/agent/ssh-agent.sock}"
 keydir="${SSH_KEY_DIR:-$HOME/.ssh}"
 agentdir=$(dirname "$sock")
 
 die() {
-	echo "ssh-agent-load: $*" >&2
-	exit 1
+    echo "ssh-agent-load: $*" >&2
+    exit 1
 }
 
 command -v ssh-add >/dev/null 2>&1 || die "ssh-add not found"
@@ -31,51 +49,140 @@ export SSH_AUTH_SOCK
 ssh-add -l >/dev/null 2>&1
 status=$?
 if [ "$status" -eq 2 ]; then
-	rm -f "$sock"
-	eval "$(ssh-agent -a "$sock" -s)" >/dev/null 2>&1 ||
-		die "failed to start ssh-agent on $sock"
+    rm -f "$sock"
+    eval "$(ssh-agent -a "$sock" -s)" >/dev/null 2>&1 ||
+        die "failed to start ssh-agent on $sock"
 fi
 
 loaded=$(ssh-add -l 2>/dev/null || true)
 added=0
 skipped=0
 
+# add_key KEY PASSPHRASE -- add one key, supplying its passphrase to ssh-add
+# via the askpass hook (this script re-execs itself and prints the passphrase).
+add_key() {
+    SSH_ASKPASS="$script_path" \
+    SSH_ASKPASS_REQUIRE=force \
+    SSH_ASKPASS_HELPER=1 \
+    SSH_ASKPASS_PASSWORD="$2" \
+    ssh-add "$1" >/dev/null 2>&1
+}
+
+# Temporary workspace for the list of encrypted keys still awaiting a
+# passphrase. These files hold key paths only -- never a passphrase.
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/ssh-agent-load.XXXXXX") ||
+    die "cannot create temporary directory"
+trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
+pending="$tmpdir/pending"
+remaining="$tmpdir/remaining"
+next="$tmpdir/next"
+: > "$pending"
+
 for key in "$keydir"/*; do
-	[ -f "$key" ] || continue
-	case "$key" in
-		*.pub|*/authorized_keys|*/known_hosts|*/known_hosts.old|*/config|*/rc)
-			continue ;;
-	esac
+    [ -f "$key" ] || continue
+    case "$key" in
+        *.pub|*/authorized_keys|*/known_hosts|*/known_hosts.old|*/config|*/rc)
+            continue ;;
+    esac
 
-	fingerprint=$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}')
-	[ -n "$fingerprint" ] || continue
+    fingerprint=$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}')
+    [ -n "$fingerprint" ] || continue
 
-	case $loaded in
-		*"$fingerprint"*)
-			echo "already loaded: ${key##*/}"
-			skipped=$((skipped + 1))
-			continue
-			;;
-	esac
+    case $loaded in
+        *"$fingerprint"*)
+            echo "already loaded: ${key##*/}"
+            skipped=$((skipped + 1))
+            continue
+            ;;
+    esac
 
-	# ssh-keygen -y with an empty passphrase fails on encrypted keys.
-	if ! ssh-keygen -y -P '' -f "$key" >/dev/null 2>&1; then
-		if [ -t 0 ]; then
-			if ssh-add "$key"; then
-				added=$((added + 1))
-			fi
-		else
-			echo "needs passphrase (skipped): ${key##*/}" >&2
-			echo "  run: ssh-add $key" >&2
-		fi
-	elif ssh-add "$key" >/dev/null 2>&1; then
-		echo "added: ${key##*/}"
-		added=$((added + 1))
-	else
-		echo "ssh-agent-load: failed to add ${key##*/}" >&2
-	fi
-
-	loaded=$(ssh-add -l 2>/dev/null || true)
+    if ssh-keygen -y -P '' -f "$key" >/dev/null 2>&1; then
+        # Unencrypted key: add it right away.
+        if ssh-add "$key" >/dev/null 2>&1; then
+            echo "added: ${key##*/}"
+            added=$((added + 1))
+            loaded=$(ssh-add -l 2>/dev/null || true)
+        else
+            echo "ssh-agent-load: failed to add ${key##*/}" >&2
+        fi
+    else
+        # Encrypted key: defer it so one passphrase can unlock several keys.
+        printf '%s\n' "$key" >> "$pending"
+    fi
 done
 
+if [ -s "$pending" ]; then
+    if [ ! -t 0 ]; then
+        # No terminal: point the user at ssh-add for each remaining key.
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            echo "needs passphrase (skipped): ${key##*/}" >&2
+            echo "  run: ssh-add $key" >&2
+        done < "$pending"
+    else
+        while [ -s "$pending" ]; do
+            key=$(sed -n '1p' "$pending")
+            [ -n "$key" ] || break
+
+            # Safety net: skip a key an earlier passphrase already loaded.
+            fingerprint=$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}')
+            case $loaded in
+                *"$fingerprint"*)
+                    sed '1d' "$pending" > "$next" && mv "$next" "$pending"
+                    continue
+                    ;;
+            esac
+
+            attempts=0
+            while :; do
+                printf 'Enter passphrase for %s: ' "${key##*/}" >&2
+                stty -echo 2>/dev/null
+                IFS= read -r passphrase < /dev/tty 2>/dev/null ||
+                    passphrase=
+                stty echo 2>/dev/null
+                printf '\n' >&2
+
+                if [ -z "$passphrase" ]; then
+                    echo "ssh-agent-load: no passphrase, skipping ${key##*/}" >&2
+                    sed '1d' "$pending" > "$next" && mv "$next" "$pending"
+                    break
+                fi
+
+                # Try this one passphrase against every key that is still
+                # pending, so keys sharing a passphrase are all unlocked at
+                # once.
+                : > "$remaining"
+                unlocked=0
+                while IFS= read -r candidate; do
+                    [ -n "$candidate" ] || continue
+                    if ssh-keygen -y -P "$passphrase" -f "$candidate" >/dev/null 2>&1; then
+                        unlocked=$((unlocked + 1))
+                        if add_key "$candidate" "$passphrase"; then
+                            echo "added: ${candidate##*/}"
+                            added=$((added + 1))
+                            loaded=$(ssh-add -l 2>/dev/null || true)
+                        else
+                            echo "ssh-agent-load: failed to add ${candidate##*/}" >&2
+                        fi
+                    else
+                        printf '%s\n' "$candidate" >> "$remaining"
+                    fi
+                done < "$pending"
+                mv "$remaining" "$pending"
+
+                [ "$unlocked" -gt 0 ] && break
+
+                attempts=$((attempts + 1))
+                if [ "$attempts" -ge 3 ]; then
+                    echo "ssh-agent-load: failed to unlock ${key##*/}" >&2
+                    sed '1d' "$pending" > "$next" && mv "$next" "$pending"
+                    break
+                fi
+                echo "incorrect passphrase, try again" >&2
+            done
+        done
+    fi
+fi
+
+unset passphrase
 echo "ssh-agent ready: $sock ($added added, $skipped already loaded)"
